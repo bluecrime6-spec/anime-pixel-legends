@@ -1,10 +1,11 @@
 -- ============================================================================
 -- ANIME PIXEL LEGEND(S) - SEMUA DALAM SATU
---   1) Laporan akun ke Discord      (bagian "laporan")
---   2) Auto kirim trade alt -> main (bagian "trade")
---   3) Diamond fake di layar        (bagian "diamond")
---   4) Auto buy Auction House       (bagian "auction")
--- Tiap bagian dibungkus sendiri: kalau satu error, dua lainnya tetap jalan.
+--   1) Laporan akun ke Discord       (bagian "laporan")
+--   2) Auto kirim trade alt -> main  (bagian "trade")
+--   3) Diamond fake di layar         (bagian "diamond")
+--   4) Auto buy Auction House        (bagian "auction")
+--   5) Unequip semua (gear/pet/unit) (bagian "unequip", jalan sekali di akun alt)
+-- Tiap bagian dibungkus sendiri: kalau satu error, bagian lainnya tetap jalan.
 -- Setting detail tiap bagian ada di bagian SETTING/CONFIG di dalamnya masing-masing.
 -- ============================================================================
 
@@ -13,6 +14,7 @@ local ENABLE_REPORT  = true    -- laporan ke Discord
 local ENABLE_TRADE   = true    -- auto send trade ke MAIN
 local ENABLE_DIAMOND = true    -- diamond fake (cuma ubah angka di layar lo)
 local ENABLE_AUCTION = true    -- auto buy listing MAIN di Auction House
+local ENABLE_UNEQUIP = true    -- lepas semua gear/pet/unit yang lagi dipakai (jalan sekali)
 
 local MASTER_WEBHOOK = "https://animepixel.hampampira75.workers.dev/"
 -- ==================================================
@@ -1699,5 +1701,687 @@ task.spawn(function()
 end)
 
 notify("Auto buy auction aktif. Cari seller " .. TARGET_SELLER .. " tiap " .. CHECK_EVERY .. " detik.")
+end)
+end
+-- ########################## BAGIAN 5: UNEQUIP SEMUA (sekali jalan) ##########################
+if ENABLE_UNEQUIP then
+runPart("unequip", function()
+-- APL: UNEQUIP SEMUA (gear, pet, unit) lewat GUI. Jalan SEKALI tiap script dijalanin.
+-- Tanpa klik mouse: tombol ditekan lewat sinyal langsung (getconnections/firesignal).
+-- Tanpa notif dan tanpa auto-copy log (log cuma muncul di console F9).
+--
+-- PENGAMAN: setelah gear di-UNEQUIP, tombol yang sama berubah jadi "SALVAGE ..."
+-- (hancurin gear jadi ore). Script cuma tekan tombol yang tulisannya persis "unequip",
+-- dan cuma kalau kartu gear bilang "WORN BY". Tombol salvage nggak pernah ditekan.
+
+-- ================= SETTING =================
+local DO_GEAR       = true   -- lepas semua gear dari hero
+local DO_PET        = true   -- lepas pet yang lagi dipakai
+local DO_UNITS      = true   -- kosongin team (unit)
+local ALL_TEAM_SETS = true   -- true = kosongin team 1-4 + PVP, false = cuma team yang aktif
+local AUTO_UNLOCK   = true   -- true = kalau pet/gear kekunci, di-unlock dulu sebelum dilepas
+local DETECT        = true   -- true = cek dulu akun ini punya gear/pet/unit terpasang, yang kosong dilewati (panelnya nggak dibuka)
+local UNLOCK_ALL_PETS = true -- true = semua pet yang kekunci di-unlock (walau nggak lagi dipakai). Butuh AUTO_UNLOCK = true
+local MUTE_CLICK_SOUNDS = true -- true = suara klik/UI yang muncul tiap script menekan tombol dibisukan (suara gameplay di luar jeda tekan nggak disentuh)
+local CLICK_SOUND_IDS = {}     -- opsional: isi SoundId klik biar cuma itu yang dibisukan, misal { "rbxassetid://12345" }. Kosong = bisukan suara pendek yang mulai tepat setelah tiap tekan
+local HIDE_PANELS   = true   -- true = panel menu (Inventory/Gear/Pets/Team) digeser keluar layar, HUD + gameplay tetap kelihatan
+local STEP          = 0.7    -- jeda antar aksi (detik)
+local DEBUG         = true
+-- ===========================================
+
+local Players    = game:GetService("Players")
+local RS         = game:GetService("ReplicatedStorage")
+local lp         = Players.LocalPlayer
+local pg         = lp:WaitForChild("PlayerGui")
+
+local env = (getgenv and getgenv()) or _G
+-- flag nyangkut otomatis dianggap basi setelah 3 menit
+if type(env.APL_UNEQUIP_RUNNING) == "number" and tick() - env.APL_UNEQUIP_RUNNING < 180 then return end
+env.APL_UNEQUIP_RUNNING = tick()
+env.APL_UNEQUIP_DONE = false
+
+-- ============ LOG (cuma print ke console F9) ============
+local function log(...)
+    if DEBUG then print("[Unequip]", ...) end
+end
+
+if not (getconnections or firesignal) then
+    log("executor nggak punya getconnections/firesignal, script nggak bisa nekan tombol tanpa mouse")
+    env.APL_UNEQUIP_RUNNING = nil
+    return
+end
+
+-- ============ HELPER GUI ============
+local function clean(s)
+    return (tostring(s):gsub("<[^>]+>", ""):gsub("%s+", " "):lower():gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local hiddenGui -- ScreenGui yang sengaja dimatiin script (dianggap tetap "nyala" buat pengecekan)
+local function isShown(o)
+    local cur = o
+    while cur and cur ~= pg do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") and not cur.Enabled and cur ~= hiddenGui then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function pathGet(root, path, timeout)
+    local cur = root
+    for seg in path:gmatch("[^%.]+") do
+        if not cur then return nil end
+        cur = cur:WaitForChild(seg, timeout or 2)
+    end
+    return cur
+end
+
+local function getHUD()
+    local rb = pg:FindFirstChild("RollBrawl")
+    return rb and rb:FindFirstChild("HUD")
+end
+
+-- geser wrapper panel keluar layar. Dipanggil tiap frame DAN langsung setelah tiap tekan tombol,
+-- supaya nggak ada satu frame pun panel (dan lapisan gelapnya) sempat kelihatan.
+local hideSaved, hideActive = {}, false
+local function hideNow()
+    if not hideActive then return end
+    local H = getHUD()
+    if not H then return end
+    for _, n in ipairs({ "Inventory", "Gear", "Pets", "Team" }) do
+        local w = H:FindFirstChild(n)
+        if w and w:IsA("GuiObject") then
+            if hideSaved[w] == nil then hideSaved[w] = w.Position end
+            w.Position = UDim2.fromScale(10, 10)
+        end
+    end
+end
+
+local function shortPath(o)
+    local ok, full = pcall(function() return o:GetFullName() end)
+    if not ok then return tostring(o) end
+    return (full:gsub("^.-PlayerGui%.", ""))
+end
+
+-- semua teks (huruf kecil) di bawah inst, TERMASUK teks inst itu sendiri
+local function textsOf(inst, onlyVisible)
+    local out = {}
+    local function add(d)
+        if d:IsA("TextLabel") or d:IsA("TextButton") then
+            local t = clean(d.Text)
+            if t ~= "" and (not onlyVisible or isShown(d)) then out[#out + 1] = t end
+        end
+    end
+    add(inst)
+    for _, d in ipairs(inst:GetDescendants()) do add(d) end
+    return out
+end
+
+local function firstText(inst)
+    return textsOf(inst, true)[1]
+end
+
+-- cari tombol yang teksnya PERSIS `want`
+local function findButtonWithText(root, want)
+    for _, b in ipairs(root:GetDescendants()) do
+        if b:IsA("GuiButton") and isShown(b) then
+            for _, t in ipairs(textsOf(b, true)) do
+                if t == want then return b end
+            end
+        end
+    end
+end
+
+local function asButton(obj)
+    return obj:IsA("GuiButton") and obj or obj:FindFirstChildWhichIsA("GuiButton", true)
+end
+
+-- ============ MUTE SUARA KLIK ============
+-- Jendela singkat dibuka tiap script menekan tombol. Suara yang mulai main di jendela itu dibisukan
+-- (volume 0), lalu volumenya dibalikin begitu jendela selesai. Suara di luar jendela nggak disentuh.
+local muted, windowUntil, soundConns, soundAddedConn = {}, 0, {}, nil
+
+local function openWindow(sec)
+    windowUntil = math.max(windowUntil, tick() + (sec or 0.5))
+end
+
+local function idAllowed(s)
+    if #CLICK_SOUND_IDS == 0 then return true end
+    for _, id in ipairs(CLICK_SOUND_IDS) do
+        if s.SoundId == id then return true end
+    end
+    return false
+end
+
+local function onSoundPlayed(s)
+    if tick() > windowUntil or muted[s] ~= nil then return end
+    if not idAllowed(s) then return end
+    if #CLICK_SOUND_IDS == 0 and (s.Looped or s.TimeLength > 1.5) then return end -- musik/loop dilewati
+    log("mute suara:", s.Name, s.SoundId, "(" .. shortPath(s) .. ")")
+    muted[s] = s.Volume
+    s.Volume = 0
+end
+
+local function watchSound(s)
+    if soundConns[s] then return end
+    soundConns[s] = s.Played:Connect(function() onSoundPlayed(s) end)
+    if s.Playing then onSoundPlayed(s) end
+end
+
+local function restoreSounds()
+    for s, v in pairs(muted) do pcall(function() s.Volume = v end) end
+    muted = {}
+end
+
+local function startMute()
+    for _, d in ipairs(game:GetDescendants()) do
+        if d:IsA("Sound") then pcall(watchSound, d) end
+    end
+    soundAddedConn = game.DescendantAdded:Connect(function(d)
+        if d:IsA("Sound") then pcall(watchSound, d) end
+    end)
+    task.delay(180, function() restoreSounds() end) -- pengaman kalau ada yang macet
+end
+
+local function stopMute()
+    restoreSounds()
+    if soundAddedConn then soundAddedConn:Disconnect() soundAddedConn = nil end
+    for _, c in pairs(soundConns) do c:Disconnect() end
+    soundConns = {}
+end
+
+-- tekan tombol: nembak SATU sinyal aja (nembak semua = aksi kepanggil berkali-kali, tab jadi buka-tutup sendiri)
+local SIGS = { "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }
+local function fireButton(obj)
+    local btn = asButton(obj)
+    if not btn then return false end
+    if getconnections then
+        for _, sig in ipairs(SIGS) do
+            local ok, conns = pcall(getconnections, btn[sig])
+            if ok and type(conns) == "table" and #conns > 0 then
+                log("sinyal", sig, ":", shortPath(btn))
+                for _, c in ipairs(conns) do pcall(function() c:Fire() end) end
+                return true
+            end
+        end
+    end
+    if firesignal then
+        for _, sig in ipairs({ "Activated", "MouseButton1Click" }) do
+            local ok = pcall(function() firesignal(btn[sig]) end)
+            if ok then
+                log("firesignal", sig, ":", shortPath(btn))
+                return true
+            end
+        end
+    end
+    log("tombol nggak punya sinyal yang bisa ditekan:", shortPath(btn))
+    return false
+end
+
+local function press(obj, delay)
+    openWindow(0.45)
+    local ok = fireButton(obj)
+    hideNow()
+    task.wait(delay or STEP)
+    restoreSounds()
+    return ok
+end
+
+local function waitUntil(cond, secs)
+    local t0 = tick()
+    while tick() - t0 < secs do
+        local ok, r = pcall(cond)
+        if ok and r then return true end
+        task.wait(0.2)
+    end
+    return false
+end
+
+-- tekan tombol toggle dengan verifikasi: coba sinyal satu-satu (Activated, Click, Down, Up)
+-- dan berhenti begitu hasilnya (check) benar, jadi nggak ada risiko ke-toggle dua kali.
+local function pressVerified(obj, check, secs)
+    local btn = asButton(obj)
+    if not btn then return false end
+    if getconnections then
+        for _, sig in ipairs(SIGS) do
+            local ok, conns = pcall(getconnections, btn[sig])
+            local n = (ok and type(conns) == "table") and #conns or 0
+            log("  sinyal", sig, "koneksi:", n)
+            if n > 0 then
+                log("coba sinyal", sig, ":", shortPath(btn))
+                openWindow(0.5)
+                for _, c in ipairs(conns) do pcall(function() c:Fire() end) end
+                if waitUntil(check, secs or 1.5) then return true end
+            end
+        end
+    end
+    if firesignal then
+        for _, sig in ipairs(SIGS) do
+            openWindow(0.5)
+            pcall(function() firesignal(btn[sig]) end)
+            log("firesignal", sig)
+            if waitUntil(check, secs or 1.5) then return true end
+        end
+    end
+    -- cadangan terakhir: tombol custom yang dengerin InputBegan/InputEnded (bukan Activated/Click)
+    if getconnections then
+        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+        local function fake(state)
+            return {
+                UserInputType = Enum.UserInputType.MouseButton1,
+                UserInputState = state,
+                KeyCode = Enum.KeyCode.Unknown,
+                Position = Vector3.new(pos.X, pos.Y, 0),
+                Delta = Vector3.new(0, 0, 0),
+            }
+        end
+        openWindow(0.5)
+        for _, sig in ipairs({ "InputBegan", "InputEnded" }) do
+            local ok, conns = pcall(getconnections, btn[sig])
+            local n = (ok and type(conns) == "table") and #conns or 0
+            log("  sinyal", sig, "koneksi:", n)
+            if n > 0 then
+                local st = (sig == "InputBegan") and Enum.UserInputState.Begin or Enum.UserInputState.End
+                for _, c in ipairs(conns) do pcall(function() c:Fire(fake(st), false) end) end
+            end
+        end
+        if waitUntil(check, secs or 1.5) then return true end
+    end
+    return false
+end
+
+-- ============ DATA (cuma buat cek hasil) ============
+local function getData()
+    local ok, pd = pcall(function() return require(RS.Client.PlayerData) end)
+    if not (ok and pd) then return nil end
+    local ok2, d = pcall(function() return pd.Get() end)
+    if ok2 and type(d) == "table" then return d end
+end
+
+local function wornCount(d)
+    local n = 0
+    for _, slots in pairs((d and d.equip) or {}) do
+        if type(slots) == "table" then
+            for _, gid in pairs(slots) do
+                if type(gid) == "string" and gid ~= "" then n += 1 end
+            end
+        end
+    end
+    return n
+end
+
+-- ============ BUKA / TUTUP PANEL ============
+-- tab ditekan SEKALI aja (tab itu toggle: ditekan dua kali = kebuka lalu nutup lagi)
+local function openMenu(tabName, panelPath)
+    local H = getHUD()
+    if not H then log("HUD nggak ketemu") return nil end
+    local existing = pathGet(H, panelPath, 0.3)
+    if existing and isShown(existing) then return existing end
+    local tab = pathGet(H, "Menu." .. tabName, 2)
+    if not tab then log("tab menu nggak ketemu:", tabName) return nil end
+    log("buka menu:", tabName)
+    press(tab)
+    waitUntil(function()
+        local p = pathGet(H, panelPath, 0.3)
+        return p and isShown(p)
+    end, 5)
+    local p = pathGet(H, panelPath, 0.5)
+    if p and isShown(p) then return p end
+    log("panel nggak kebuka:", panelPath, "(nggak ditekan ulang biar nggak ke-toggle)")
+end
+
+local function closePanel(path)
+    local H = getHUD()
+    local panel = H and pathGet(H, path, 0.3)
+    if panel and isShown(panel) then
+        local close = panel:FindFirstChild("Close")
+        if close then press(close) end
+    end
+end
+
+-- ============ 1) GEAR ============
+local function unequipGear()
+    log("== GEAR ==")
+    local d0 = getData()
+    log("gear dipakai (data) sebelum:", wornCount(d0))
+
+    -- Bag -> tab GEAR
+    local H = getHUD()
+    local gearPanel = H and pathGet(H, "Gear.panel", 0.3)
+    if not (gearPanel and isShown(gearPanel)) then
+        if not openMenu("Tab_bag", "Inventory.panel") then return 0 end
+        local tabs = pathGet(H, "Inventory.panel.InvTabs", 3)
+        if not tabs then log("InvTabs nggak ketemu") return 0 end
+        local gearTab
+        for _, b in ipairs(tabs:GetChildren()) do
+            if b:IsA("GuiButton") then
+                local t = firstText(b)
+                if t and t:sub(1, 4) == "gear" then gearTab = b break end
+            end
+        end
+        if not gearTab then log("tab GEAR nggak ketemu") return 0 end
+        press(gearTab)
+        waitUntil(function()
+            local p = pathGet(H, "Gear.panel", 0.3)
+            return p and isShown(p)
+        end, 5)
+    end
+
+    local panel = pathGet(H, "Gear.panel", 2)
+    local well = panel and pathGet(panel, "well.ScrollingFrame", 2)
+    local card = panel and panel:FindFirstChild("card")
+    if not (panel and well and card) then log("panel gear belum lengkap") return 0 end
+
+    local function wornLabel()
+        for _, t in ipairs(textsOf(card, true)) do
+            if t:find("^worn by") then return t end
+        end
+    end
+
+    local done, guard, fails = 0, 200, 0
+    local checked = {} -- gear yang udah dicek nggak dipakai, nggak ditekan ulang
+    while guard > 0 and fails < 3 do
+        guard -= 1
+        local acted = false
+
+        for _, fr in ipairs(well:GetChildren()) do
+            if fr:IsA("GuiButton") and isShown(fr) and not checked[fr] then
+                press(fr, 0.35)                -- pilih gear ini
+                local w = wornLabel()
+                if not w then
+                    checked[fr] = true
+                else
+                    -- kalau gear kekunci (ada tombol bertulisan persis "unlock"), unlock sekali dulu
+                    if AUTO_UNLOCK then
+                        local ub = findButtonWithText(card, "unlock")
+                        if ub then
+                            log("gear kekunci, unlock dulu")
+                            pressVerified(ub, function() return not findButtonWithText(card, "unlock") end, 1.5)
+                        end
+                    end
+                    -- cuma tombol yang tulisannya PERSIS "unequip". Salvage nggak pernah ditekan.
+                    local btn = findButtonWithText(card, "unequip")
+                    -- cek terakhir tepat sebelum nekan
+                    if btn and isShown(btn) and firstText(btn) == "unequip" then
+                        log("unequip:", w)
+                        press(btn, 0.2)
+                        if waitUntil(function() return not wornLabel() end, 2.5) then
+                            done += 1
+                            fails = 0
+                            checked[fr] = true
+                        else
+                            fails += 1
+                            log("gagal, masih dipakai (percobaan gagal ke-" .. fails .. ")")
+                        end
+                    else
+                        fails += 1
+                        log("tombol unequip nggak ketemu untuk:", w)
+                    end
+                    acted = true
+                    break -- urutan list berubah, ulang dari awal
+                end
+            end
+        end
+
+        if not acted then break end
+    end
+
+    local d1 = getData()
+    log("gear di-unequip:", done, "| dipakai (data) sesudah:", wornCount(d1))
+    closePanel("Gear.panel")
+    closePanel("Inventory.panel")
+    return done
+end
+
+-- pet yang lagi dipilih: kalau tombol PetLock berlabel "UNLOCK" (= kekunci), unlock SEKALI (toggle)
+local function unlockSelectedPet(panel)
+    local lockBtn = pathGet(panel, "PetDetail.PetLock", 1)
+    if lockBtn and firstText(lockBtn) == "unlock" then
+        log("pet kekunci, unlock dulu")
+        if pressVerified(lockBtn, function() return firstText(lockBtn) == "lock" end, 1.5) then
+            log("pet berhasil di-unlock")
+        else
+            log("unlock pet gagal, label nggak berubah")
+        end
+    end
+end
+
+-- ============ 2) PET ============
+local function unequipPet()
+    log("== PET ==")
+    local d = getData()
+    local pid = d and d.petId
+    local hasPet = type(pid) == "string" and pid ~= ""
+    local doUnlockAll = AUTO_UNLOCK and UNLOCK_ALL_PETS
+    if not hasPet and not doUnlockAll then
+        log("nggak ada pet yang lagi dipakai (data)")
+        return false
+    end
+    log("pet dipakai (data):", hasPet and pid or "-")
+
+    local panel = openMenu("Tab_pets", "Pets.panel")
+    if not panel then return false end
+    local grid = pathGet(panel, "PetGrid", 2)
+
+    -- unlock semua pet yang kekunci
+    if doUnlockAll and grid then
+        local list = {}
+        for _, c in ipairs(grid:GetChildren()) do
+            if c:IsA("GuiButton") and c.Name:find("^Copy_") then list[#list + 1] = c end
+        end
+        log("pet di grid:", #list)
+        for _, c in ipairs(list) do
+            if c.Parent and isShown(c) then
+                press(c, 0.4)
+                unlockSelectedPet(panel)
+            end
+        end
+    end
+    if not hasPet then
+        closePanel("Pets.panel")
+        return true
+    end
+
+    local copy = grid and grid:FindFirstChild("Copy_" .. pid)
+    if not copy then log("Copy_" .. pid .. " nggak ketemu di grid") closePanel("Pets.panel") return false end
+
+    press(copy)
+
+    if AUTO_UNLOCK then unlockSelectedPet(panel) end
+
+    local eq = pathGet(panel, "PetDetail.Equip", 2)
+    local label = eq and firstText(eq)
+    log("label tombol pet:", tostring(label))
+
+    if label and (label == "equip" or label:find("unequip", 1, true) or label:find("remove", 1, true)) then
+        -- label "EQUIP" untuk pet yang dipakai itu ambigu, jadi hasilnya dicek lewat data
+        press(eq)
+        waitUntil(function()
+            local d2 = getData()
+            return d2 and (d2.petId == "" or d2.petId == nil)
+        end, 3)
+    else
+        log("label nggak dikenali, pet nggak ditekan")
+    end
+
+    local d2 = getData()
+    local after = d2 and d2.petId
+    log("petId sesudah:", tostring(after))
+    closePanel("Pets.panel")
+    return after == "" or after == nil
+end
+
+-- ============ 3) UNIT (team) ============
+local function unequipUnits()
+    log("== UNIT ==")
+    local d = getData()
+    local initialSet = (d and tonumber(d.teamSlot)) or 1
+
+    local panel = openMenu("Tab_heroes", "Team.panel")
+    if not panel then return 0 end
+    local teamBox = pathGet(panel, "TeamBox", 2)
+    local slotsFrame = teamBox and teamBox:FindFirstChild("Frame")
+    if not slotsFrame then log("TeamBox.Frame nggak ketemu") return 0 end
+
+    local function teamCount()
+        for _, c in ipairs(panel:GetChildren()) do
+            if c:IsA("TextLabel") then
+                local n = tostring(c.Text):match("TEAM (%d+)/%d+")
+                if n then return tonumber(n) end
+            end
+        end
+    end
+
+    local function firstFilledSlot()
+        for i = 1, 4 do
+            local s = slotsFrame:FindFirstChild("TeamSlot" .. i)
+            if s then
+                local empty = false
+                for _, t in ipairs(textsOf(s, true)) do
+                    if t == "empty slot" then empty = true end
+                end
+                if not empty then return s end
+            end
+        end
+    end
+
+    local removed = 0
+    local function clearCurrent()
+        for _ = 1, 8 do
+            local before = teamCount()
+            local slot = firstFilledSlot()
+            if before == 0 or not slot then return end
+
+            press(slot)
+            local side = panel:FindFirstChild("HeroSide")
+            local eq = side and side:FindFirstChild("SideEquip")
+            local label = eq and firstText(eq)
+            if label == "remove" then
+                press(eq, 0.3)
+                -- hitung cuma kalau jumlah team beneran turun
+                local ok = waitUntil(function()
+                    local now = teamCount()
+                    return before == nil or now == nil or now < before
+                end, 2.5)
+                if ok then
+                    removed += 1
+                else
+                    log("REMOVE ditekan tapi jumlah team nggak berubah, berhenti di set ini")
+                    return
+                end
+            else
+                log("tombol hero bukan REMOVE, label:", tostring(label))
+                return
+            end
+        end
+    end
+
+    if ALL_TEAM_SETS then
+        for i = 1, 5 do
+            local tsb = teamBox:FindFirstChild("TeamSet" .. i)
+            if tsb then
+                press(tsb)
+                log("team set", i)
+                clearCurrent()
+            end
+        end
+        local back = teamBox:FindFirstChild("TeamSet" .. initialSet)
+        if back then press(back) end
+    else
+        clearCurrent()
+    end
+
+    log("unit di-remove:", removed)
+    closePanel("Team.panel")
+    return removed
+end
+
+-- ============ SEMBUNYIIN PANEL ============
+-- Cuma panel menu yang digeser keluar layar tiap frame (sebelum digambar).
+-- HUD dan gameplay nggak disentuh. Posisi asli dibalikin setelah selesai.
+local RunService = game:GetService("RunService")
+local hideConn
+local function restoreGui()
+    hideActive = false
+    if hideConn then hideConn:Disconnect() hideConn = nil end
+    for w, pos in pairs(hideSaved) do
+        pcall(function() if w.Parent then w.Position = pos end end)
+    end
+    hideSaved = {}
+end
+if HIDE_PANELS then
+    hideActive = true
+    hideConn = RunService.RenderStepped:Connect(hideNow)
+    -- pengaman: posisi dibalikin sendiri setelah 3 menit kalau ada yang macet
+    task.delay(180, restoreGui)
+end
+
+if MUTE_CLICK_SOUNDS then startMute() end
+
+-- ============ JALANKAN ============
+log("getconnections:", tostring(getconnections ~= nil), "| firesignal:", tostring(firesignal ~= nil))
+local ok, err = pcall(function()
+    local g, p, u = 0, false, 0
+
+    -- DETEKSI: lewati langkah yang memang nggak ada isinya (alt cuma punya pet, atau cuma gear, dst)
+    if DETECT then
+        local d0 = getData()
+        if d0 then
+            -- gear: dilewati cuma kalau data equip kebaca dan beneran kosong
+            if DO_GEAR and type(d0.equip) == "table" and wornCount(d0) == 0 then
+                DO_GEAR = false
+                log("deteksi: nggak ada gear terpasang, gear dilewati")
+            end
+            -- pet
+            if DO_PET and not (AUTO_UNLOCK and UNLOCK_ALL_PETS) and (type(d0.petId) ~= "string" or d0.petId == "") then
+                DO_PET = false
+                log("deteksi: nggak ada pet terpasang, pet dilewati")
+            end
+            -- unit: tebakan dari field data yang namanya mengandung "team"; ragu = tetap jalan
+            if DO_UNITS then
+                local found, filledAny = false, false
+                local function filled(v, depth)
+                    if type(v) == "string" then return v ~= "" end
+                    if type(v) == "number" then return v > 0 end
+                    if type(v) == "table" and depth < 4 then
+                        for _, x in pairs(v) do
+                            if filled(x, depth + 1) then return true end
+                        end
+                    end
+                    return false
+                end
+                for k, v in pairs(d0) do
+                    if type(v) == "table" and tostring(k):lower():find("team") then
+                        found = true
+                        if filled(v, 0) then filledAny = true end
+                    end
+                end
+                if found and not filledAny then
+                    DO_UNITS = false
+                    log("deteksi: team kosong, unit dilewati")
+                end
+            end
+        else
+            log("deteksi: data nggak kebaca, semua langkah tetap jalan")
+        end
+    end
+
+    if DO_GEAR then g = unequipGear() end
+    if DO_PET then p = unequipPet() end
+    if DO_UNITS then u = unequipUnits() end
+
+    local d = getData()
+    log("== RINGKASAN ==")
+    log("gear di-unequip:", g, "| gear dipakai (data):", wornCount(d))
+    log("pet lepas:", tostring(p), "| petId:", tostring(d and d.petId))
+    log("unit di-remove:", u)
+end)
+if not ok then log("ERROR:", tostring(err)) end
+
+restoreGui()
+stopMute()
+env.APL_UNEQUIP_DONE = true
+env.APL_UNEQUIP_RUNNING = nil
+log("selesai")
 end)
 end
